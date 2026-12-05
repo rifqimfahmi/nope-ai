@@ -83,27 +83,35 @@ docker compose up --build -d
 - Postgres: localhost:5433 (mapped to avoid clashing with a local Postgres on
   the default 5432)
 
-`docker-compose.prod.yml` is a production overlay layered on top of the base
-file with `-f` — it only touches `frontend` for now (`fastapi`/`streamlit`
-don't have production targets yet):
+`docker-compose.prod.yml` is a separate, standalone stack — it does **not**
+layer on top of `docker-compose.yml`; every service it defines (`postgres-prod`,
+`phoenix-prod`, `fastapi`, `frontend`, plus the opt-in `migrate`,
+`metabase-prod`) is fully self-contained, so it can be
+deployed with only `-f docker-compose.prod.yml`. The two stacks can still run
+side by side on the same host — prod's data-holding services use their own
+`-prod`-suffixed names, volumes and (mostly non-public) ports.
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build frontend
+./deploy-prod.sh
 ```
 
-This builds `frontend`'s `runner` stage (see [`frontend/README.md`](frontend/README.md#docker))
-instead of `dev` — no bind mount, no `next dev`, just the compiled standalone
-server. No extra env vars needed: `FASTAPI_URL`/`DATABASE_URL` from the base
-file are already correct (frontend, fastapi and postgres share one Docker
-network either way), and neither is a build-time secret — the browser never
+This brings up `postgres-prod`, runs migrations via the one-off `migrate`
+service (builder stage, has `drizzle-kit`), then builds and (re)starts
+`frontend` and `fastapi` from their `runner` stage (see
+[`frontend/README.md`](frontend/README.md#docker)) — no bind mount, no
+`next dev`/`--reload`, just the compiled standalone output. Neither
+`FASTAPI_URL` nor `DATABASE_URL` is a build-time secret — the browser never
 talks to FastAPI or Postgres directly, only this app's own route handlers do,
 server-side, at request time. The `runner` stage deliberately excludes
-`drizzle-kit`, so migrations are **not** applied automatically; run them once
-against the target database before (or right after) deploying:
+`drizzle-kit`, so migrations are never applied by `frontend`/`fastapi`
+themselves.
+
+To run the steps by hand instead of via `deploy-prod.sh`:
 
 ```bash
-cd frontend
-DATABASE_URL=postgres://postgres:postgres@localhost:5433/nope_ai pnpm db:migrate
+docker compose -f docker-compose.prod.yml up -d postgres-prod
+docker compose -f docker-compose.prod.yml --profile migrate run --rm migrate
+docker compose -f docker-compose.prod.yml up -d --build frontend fastapi phoenix-prod
 ```
 
 ## Switching LLM providers

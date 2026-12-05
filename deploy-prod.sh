@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Rebuilds and deploys the prod stack (docker-compose.yml + docker-compose.prod.yml).
+# Rebuilds and deploys the prod stack (docker-compose.prod.yml - standalone,
+# unrelated to docker-compose.yml's dev stack).
 # Mirrors the manual steps documented at the top of docker-compose.prod.yml:
 #   1. bring up postgres-prod
 #   2. apply migrations (migrate service waits for postgres-prod to be healthy)
@@ -13,7 +14,7 @@ if [[ ! -f .env ]]; then
   exit 1
 fi
 
-COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)
+COMPOSE=(docker compose -f docker-compose.prod.yml)
 
 echo "==> Starting postgres-prod"
 "${COMPOSE[@]}" up -d postgres-prod

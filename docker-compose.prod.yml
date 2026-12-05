@@ -1,22 +1,18 @@
-# Production overlay. Layers on top of the base docker-compose.yml (dev/local
-# stack) rather than replacing it. streamlit has no place in prod, so it's
-# simply never named in the `up` command below - it's still defined in the
-# base file (for dev), just not started.
+# Production stack. Fully standalone - does NOT layer on top of
+# docker-compose.yml (that file is dev/local only). Every service below has
+# its own complete definition; nothing here merges with or depends on the
+# base file's service definitions.
 #
-#   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
-#     up -d --build frontend fastapi postgres-prod phoenix-prod
+#   docker compose -f docker-compose.prod.yml up -d --build frontend fastapi postgres-prod phoenix-prod
 #
-#   # Metabase is opt-in even in prod (same as dev's `--profile tools`):
-#   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
-#     --profile tools up -d metabase-prod
+#   # Metabase is opt-in (same idea as dev's `--profile tools`):
+#   docker compose -f docker-compose.prod.yml --profile tools up -d metabase-prod
 #
-# postgres-prod, phoenix-prod and metabase-prod are separate services (own
-# volumes, own - or no - host ports) so prod data never lives alongside dev's,
-# and the two stacks can run side by side on one host without colliding.
-# `frontend` and `fastapi` stay as the same service names as the base file -
-# only their build target and, where relevant, the hostnames they talk to
-# change - since they're stateless and don't need an isolated instance the
-# way the data-holding services do.
+# postgres-prod, phoenix-prod and metabase-prod keep the `-prod` suffix (and
+# their own volumes/host ports, separate from docker-compose.yml's `postgres`/
+# `phoenix`/`metabase`) so the two stacks can still run side by side on one
+# host without colliding, even though they're no longer defined in the same
+# compose invocation.
 #
 # FASTAPI_URL/DATABASE_URL are not build-time secrets - both are read
 # server-side, at request time, by this app's own route handlers
@@ -25,28 +21,9 @@
 # Migrations are NOT run automatically - the `runner` target deliberately
 # excludes drizzle-kit to stay small. Apply them separately before deploying,
 # via the `migrate` service below (builder target, so drizzle-kit is present):
-#   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
-#     --profile migrate run --rm migrate
+#   docker compose -f docker-compose.prod.yml --profile migrate run --rm migrate
 
 services:
-  # Base file's dev-only streamlit/postgres/phoenix have no place in prod -
-  # gate them behind a profile nothing here activates, so a bare `up -d` on
-  # the merged prod config can't accidentally instantiate them (only naming
-  # one explicitly, or activating --profile dev-only, would). Their prod
-  # counterparts (postgres-prod, phoenix-prod) are unaffected - profiles
-  # only apply to the service they're declared on.
-  streamlit:
-    profiles:
-      - dev-only
-
-  postgres:
-    profiles:
-      - dev-only
-
-  phoenix:
-    profiles:
-      - dev-only
-
   postgres-prod:
     image: postgres:16-alpine
     restart: unless-stopped
@@ -76,24 +53,25 @@ services:
 
   fastapi:
     build:
+      context: ./fastapi-service
       target: runner
     restart: unless-stopped
+    env_file:
+      - .env
     environment:
       - PHOENIX_COLLECTOR_ENDPOINT=http://phoenix-prod:4317
     # /challenge-me has no auth of its own and is meant to be reached only
-    # through the frontend's proxy route (which rate-limits by IP) - unlike
-    # dev's "8000:8000", never bind this to the public interface in prod.
-    ports: !override
+    # through the frontend's proxy route (which rate-limits by IP) - never
+    # bind this to the public interface.
+    ports:
       - "127.0.0.1:8000:8000"
-    # The dev stage's bind mount + venv volume don't apply to the
-    # self-contained runner image - clear them instead of running the
-    # production container with the host's ./fastapi-service mounted over it.
-    volumes: !reset []
-    depends_on: !override
-      - phoenix-prod
+    depends_on:
+      phoenix-prod:
+        condition: service_started
 
   frontend:
     build:
+      context: ./frontend
       target: runner
       # NEXT_PUBLIC_ vars are inlined by Next.js at `pnpm build` time, not
       # read at runtime - must be passed as a build arg (not `environment:`)
@@ -105,41 +83,34 @@ services:
     restart: unless-stopped
     # Dev's 3000:3000 collides with other apps on this host - prod gets its
     # own free host port instead.
-    ports: !override
+    ports:
       - "3008:3000"
     environment:
+      # Internal upstream, read server-side only (see frontend/src/app/api/challenge-me/route.ts).
+      - FASTAPI_URL=http://fastapi:8000
       - DATABASE_URL=postgres://${POSTGRES_USER:?POSTGRES_USER must be set in .env}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres-prod:5432/${POSTGRES_DB:?POSTGRES_DB must be set in .env}
       - NEXT_PUBLIC_SITE_URL=${NEXT_PUBLIC_SITE_URL:?NEXT_PUBLIC_SITE_URL must be set in .env}
-      # Overrides the dev test key the base docker-compose.yml sets for this same
-      # var - without this, it'd leak through into the prod container's runtime
-      # env (merged from the base file) even though the served JS bundle is
-      # already correct via build.args above. Functionally inert today (only a
-      # "use client" component reads it, build-time-inlined), but kept in sync
-      # with build.args to avoid a misleading runtime env and match how
-      # NEXT_PUBLIC_SITE_URL is handled.
       - NEXT_PUBLIC_TURNSTILE_SITE_KEY=${NEXT_PUBLIC_TURNSTILE_SITE_KEY:?NEXT_PUBLIC_TURNSTILE_SITE_KEY must be set in .env}
       # Server-only, read at request time by /api/challenge-me (see route.ts) -
       # unlike the NEXT_PUBLIC_ site key above, never inlined into client bundles.
       - TURNSTILE_SECRET_KEY=${TURNSTILE_SECRET_KEY:?TURNSTILE_SECRET_KEY must be set in .env}
-    # The dev stage's bind mount + anti-shadow volumes don't apply to the
-    # self-contained runner image - clear them instead of running the
-    # production container with the host's ./frontend mounted over it.
-    volumes: !reset []
-    depends_on: !override
+    depends_on:
       fastapi:
         condition: service_started
       postgres-prod:
         condition: service_healthy
 
-  # One-off migration runner, built from the `builder` stage (has drizzle-kit,
-  # unlike `runner`) so it can apply migrations without bloating the prod
-  # image that actually serves traffic. Profile-gated like metabase-prod/newt
-  # so it never starts on a bare `up -d` - invoke it explicitly as a deploy
-  # step (see top-of-file comment).
+  # One-off migration runner, built from the `dev` stage (deps + source copy,
+  # no `next build`) so it has drizzle-kit - a devDependency, already present
+  # after `deps`'s `pnpm install` - without bloating the prod image that
+  # actually serves traffic, and without needing the NEXT_PUBLIC_* build args
+  # that `next build` (and only `next build`) requires. Profile-gated like
+  # metabase-prod so it never starts on a bare `up -d` - invoke it
+  # explicitly as a deploy step (see top-of-file comment).
   migrate:
     build:
       context: ./frontend
-      target: builder
+      target: dev
     profiles:
       - migrate
     command: ["pnpm", "db:migrate"]
@@ -166,36 +137,6 @@ services:
       - "127.0.0.1:3009:3000" # dev uses 3004
     depends_on:
       - postgres-prod
-
-  # Pangolin tunnel into this host. Opt-in like metabase-prod - start with
-  # `--profile tunnel up -d newt`.
-  newt:
-    image: fosrl/newt
-    container_name: nope-ai-2_newt
-    restart: unless-stopped
-    profiles:
-      - tunnel
-    environment:
-      - PANGOLIN_ENDPOINT=https://appsto.me
-      - NEWT_ID=gx3zj1oi1g1u7gh
-      - NEWT_SECRET=${NEWT_SECRET:?NEWT_SECRET required}
-
-  # Restarts the newt container if it drops off Pangolin - watches it via the
-  # host's Docker socket, so it can act on `newt` without being in its network.
-  newt-monitor:
-    image: ghcr.io/rifqimfahmi/newt-monitor:1.0.3
-    restart: unless-stopped
-    profiles:
-      - tunnel
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-    environment:
-      - MONITOR_URL=${MONITOR_URL:?MONITOR_URL env is required}
-      - CONTAINER_NAME=nope-ai-2_newt
-      - CHECK_INTERVAL=30
-      - LOG_LEVEL=INFO
-    depends_on:
-      - newt
 
 volumes:
   postgres-prod-data:
